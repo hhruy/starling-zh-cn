@@ -1,0 +1,135 @@
+# 在 GitHub 的云端机器上编译「Starling 启动器简体中文」APK。
+#
+# 用法：把本仓库放到你自己的 GitHub 账号下（新建仓库上传，或 fork 后替换文件均可），
+# 打开 Actions → "Build Chinese launcher APK" → Run workflow，
+# 选好参数（默认 arm64-v8a + fast + release）后等构建结束，
+# 在该次运行页面底部下载 starling-zh-cn-<abi>-<variant> 这个 artifact，解压即得 APK。
+name: Build Chinese launcher APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      abi:
+        description: "手机 CPU 架构（绝大多数手机是 arm64-v8a）"
+        type: choice
+        options: [arm64-v8a, armeabi-v7a, x86_64, x86]
+        default: arm64-v8a
+      profile:
+        description: "编译配置：fast 与正式版同档（游戏性能好，约 1.5-2.5 小时）；quick 只适合快速试补丁"
+        type: choice
+        options: [fast, quick]
+        default: fast
+      variant:
+        description: "应用身份：release 替换官方版；preview / dev 与官方版共存"
+        type: choice
+        options: [release, preview, dev]
+        default: release
+
+permissions:
+  contents: read
+
+jobs:
+  apk:
+    name: Build ${{ inputs.abi }} (${{ inputs.profile }}, ${{ inputs.variant }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - name: Check out this patch repository
+        uses: actions/checkout@v4
+        with:
+          path: patch
+
+      - name: Check out Starling v0.9.0
+        uses: actions/checkout@v4
+        with:
+          repository: starling-client/starling
+          ref: v0.9.0
+          path: starling
+
+      - name: Apply the Chinese launcher patch
+        run: |
+          set -euo pipefail
+          python3 patch/tools/apply_patch.py patch/patches/android_control_theme.rs starling
+          python3 patch/tools/apply_patch.py patch/patches/client_lib.rs starling
+          cp -rv patch/files/. starling/
+          # 固定签名用的 debug keystore（别名 horizon-debug，口令 android）：
+          # 每次构建签名一致，新 APK 才能直接覆盖旧 APK 安装。
+          mkdir -p starling/target/android
+          cp patch/debug.keystore starling/target/android/debug.keystore
+
+      - name: Show what the patch changed
+        run: |
+          git -C starling --no-pager diff --stat
+          ls -l starling/crates/horizon-client/assets/lang starling/crates/horizon-client/assets/fonts
+
+      - name: Set up JDK 25
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+
+      - name: Install the Android build-tools, platform and NDK build_apk.py pins
+        run: |
+          set -euo pipefail
+          sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          sdkmanager="$sdk/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$sdkmanager" ]; then sdkmanager="$(command -v sdkmanager)"; fi
+          yes | "$sdkmanager" --install \
+            "build-tools;35.0.0" "platforms;android-36" "ndk;28.2.13676358" > /dev/null
+          echo "ANDROID_HOME=$sdk" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$sdk/ndk/28.2.13676358" >> "$GITHUB_ENV"
+
+      - name: Install Rust for Android and cargo-ndk
+        run: |
+          set -euo pipefail
+          case "${{ inputs.abi }}" in
+            arm64-v8a)   rust_target=aarch64-linux-android ;;
+            armeabi-v7a) rust_target=armv7-linux-androideabi ;;
+            x86_64)      rust_target=x86_64-linux-android ;;
+            x86)         rust_target=i686-linux-android ;;
+          esac
+          # 仓库自带脚本：按 tools/ci/rust-version 装固定的 Rust（1.99.1），
+          # rust-src 是 build_apk.py 编译 std 用的。
+          bash starling/tools/ci/rustup_install.sh \
+            --profile minimal --component rust-src --target "$rust_target"
+          cargo install cargo-ndk --version 3.5.4 --locked
+
+      # fast 档一次优化 16 个 codegen unit，仓库自己的 release CI 也要加 swap 才不 OOM。
+      - name: Make room for a fast build
+        if: inputs.profile == 'fast'
+        run: |
+          set -euo pipefail
+          sudo swapoff -a || true
+          where=/mnt; size=20G
+          avail=$(df --output=avail -BG "$where" 2>/dev/null | tail -1 | tr -dc 0-9)
+          if [ "${avail:-0}" -lt 30 ]; then where=$RUNNER_TEMP; size=10G; fi
+          sudo fallocate -l "$size" "$where/fast.swap"
+          sudo chmod 600 "$where/fast.swap"
+          sudo mkswap "$where/fast.swap" > /dev/null
+          sudo swapon "$where/fast.swap"
+          free -h
+          echo "CARGO_BUILD_JOBS=3" >> "$GITHUB_ENV"
+
+      - name: Build the APK
+        working-directory: starling
+        env:
+          ABI: ${{ inputs.abi }}
+          PROFILE: ${{ inputs.profile }}
+          VARIANT: ${{ inputs.variant }}
+          HORIZON_ANDROID_KEY_ALIAS: horizon-debug
+        run: |
+          set -euo pipefail
+          variant_flag=""
+          case "$VARIANT" in
+            preview) variant_flag="--preview" ;;
+            dev)     variant_flag="--dev" ;;
+          esac
+          python3 packaging/android/build_apk.py --abi "$ABI" --profile "$PROFILE" $variant_flag
+
+      - name: Upload the APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: starling-zh-cn-${{ inputs.abi }}-${{ inputs.variant }}
+          path: starling/target/android/starling-*.apk
+          if-no-files-found: error
+          retention-days: 30
