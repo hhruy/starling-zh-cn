@@ -44,16 +44,17 @@
 .github/workflows/build-apk.yml          GitHub Actions 工作流（拉 v0.9.0 → 打补丁 → 编译 → 传 APK）
 patches/android_control_theme.rs         文本绘制入口的改动（本地化、中文回退字体、字偶距、截断测量）
 patches/client_lib.rs                    注册 launcher_i18n 模块（改一行）
+patches/github_mirror.patch              GitHub raw 下载改走镜像（国内首次启动不再卡住）
 files/…/src/launcher_i18n.rs             新的翻译模块：按英文原文查表，查不到就原样显示英文
-files/…/assets/lang/zh_cn_launcher.json  215 条中英对照词表
-files/…/assets/fonts/NotoSansSC-Regular-subset.otf  中文字体子集（507 个字符，OFL 1.1）
+files/…/assets/lang/zh_cn_launcher.json  788 条中英对照词表
+files/…/assets/fonts/NotoSansSC-Regular-subset.otf  完整 Noto Sans SC（8.3 MB，3 万+ 字形，OFL 1.1）
 tools/apply_patch.py                     打补丁的小脚本（不依赖 git / patch 命令）
 debug.keystore                           固定签名用的调试密钥
 ```
 
 原理：`Ui::measure`、`Ui::text_line`、`Ui::fit_text` 是启动器所有文字测量与绘制（含截断省略号）
 的必经之路，在这里把英文原文换成中文，宽度也按中文和实际字体来算，所以布局不会错位；
-Geist 字体没有字形时自动回退到 Noto Sans SC 子集来画汉字。
+Geist 字体没有字形时自动回退到 Noto Sans SC 来画汉字。
 
 ---
 
@@ -75,6 +76,12 @@ Geist 字体没有字形时自动回退到 Noto Sans SC 子集来画汉字。
    `Ui::fit_text` 先用英文字宽把文案截成 `"...英文..."` 再绘制，截断后的字符串和词表 key 对不上，
    于是永远显示英文——设置页里那些「Automatically jump when walking up 1-block terrain steps」
    这类长说明最容易中招。改为先查表再按中文（含回退字体）的字宽截断。
+4. **首次启动卡在下载（国内网络）。**
+   准备游戏文件时要先从 `raw.githubusercontent.com` 拉 Mojang 的 Bedrock 控制纹理
+   （`android_control_assets.rs`）和触摸按钮（`bedrock_touch.rs`），国内直连会得到
+   `os error 111`，界面停在 “Something went wrong / Control textures”。
+   改为**镜像优先**：先试 `https://ghproxy.net/<原地址>`，失败再走原地址；
+   下载内容仍按清单里的 SHA-256 / SHA-1 校验，不会放过错误文件。
 
 ---
 
@@ -86,7 +93,7 @@ Geist 字体没有字形时自动回退到 Noto Sans SC 子集来画汉字。
   类型与借用检查通过。
 - ✅ 词表 215 条里有 207 条能在 `launcher_pages.rs` / `launcher.rs` 里找到**完全一致**的字符串字面量
   （其余在别的文件），说明 key 对得上，不会白翻。
-- ✅ 字体子集覆盖词表的**全部**字符（cmap 共 507 个码位，0 缺失）。字体是 CFF2 可变字体，
+- ✅ 字体覆盖词表的**全部**字符（cmap 共 30890 个码位，798 个需要字符 0 缺失），
   ab_glyph 默认开启的 `variable-fonts` feature 会使 ttf-parser 走 CFF2 轮廓，能正常栅格化。
 - ⚠️ 本机没有 Android NDK / MSVC，**没有做完整的 Android 编译和真机运行**；这一步留给上面的 CI。
 
@@ -94,10 +101,11 @@ Geist 字体没有字形时自动回退到 Noto Sans SC 子集来画汉字。
 
 ## 五、已知限制（补丁本身的能力边界）
 
-- 词表 **215 条**：覆盖侧栏、顶部按钮、设置主页卡片、诊断/遥测页、文件管理器对话框、常用按钮等；
+- 词表 **788 条**：覆盖启动器主界面、设置项标题与说明、目录/登录/文件管理/皮肤披风/浏览器等；
   `format!` 拼出来的动态文案（如 “Installed 3 mods”）和部分二级页面长句仍是英文。
-- 字体子集只含界面里用到的 **507 个字符**：中文界面的世界名 / 服务器名 / 玩家名里出现子集外的
-  汉字会缺字形（显示为空白或方块）。要支持任意中文输入得换更大子集（常用 3500 字约 1.5 MB）。
+- 字体已换成完整的 Noto Sans SC（8.3 MB，cmap 30890 个码位），简体中文不再缺字，代价是 APK 大约多 5 MB。
+- 首次启动的**准备/报错页**（`game/starling/setup`，用 `HudBatch` 绘制）不在这次改动范围内，
+  仍显示英文；要汉化得另改那一处的绘制代码。
 - 只改**启动器界面**；游戏内（Minecraft）的中文由它自己的 `assets/horizon/lang/zh_cn.json` 负责。
 - 想临时看英文原文：启动时设置环境变量 `STARLING_UI_LANG=en`（需要能控制应用环境，一般用不到）。
 
@@ -123,22 +131,10 @@ Geist 字体没有字形时自动回退到 Noto Sans SC 子集来画汉字。
 
 **想加/改翻译？**
 改 `files/crates/horizon-client/assets/lang/zh_cn_launcher.json`（键要和代码里的英文原文完全一致），
-重新跑一次工作流即可。新增词条如果用到子集外的汉字，需要重做字体子集：
+重新跑一次工作流即可。字体已经是完整 Noto Sans SC（3 万+ 字形），**新增词条不用再动字体**。
 
-```bash
-pip install fonttools
-python3 -c "
-import json
-from fontTools import subset
-from fontTools.ttLib import TTFont
-chars = set(''.join(json.load(open('files/crates/horizon-client/assets/lang/zh_cn_launcher.json', encoding='utf-8')).values()))
-chars |= {chr(c) for c in range(32, 127)}
-font = TTFont('/path/to/NotoSansCJK-VF.otf.ttc', fontNumber=2)  # 2 = SC
-opt = subset.Options(); opt.layout_features = ['*']; opt.name_IDs = ['*']; opt.notdef_outline = True
-sub = subset.Subsetter(options=opt); sub.populate(text=''.join(sorted(chars))); sub.subset(font)
-font.save('files/crates/horizon-client/assets/fonts/NotoSansSC-Regular-subset.otf')
-"
-```
+找漏翻的英文：在 `crates/horizon-client/src/ha_launcher/` 里搜字符串字面量，
+或者把界面截图发我，我按截图补。
 
 **私有仓库会消耗 Actions 分钟数吗？**
 会。免费额度 2000 分钟/月，一次 `fast` 构建大约 100～150 分钟。用 public 仓库不计分钟数（推荐）。

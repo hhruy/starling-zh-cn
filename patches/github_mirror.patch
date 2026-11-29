@@ -1,0 +1,101 @@
+--- a/crates/horizon-client/src/android_control_assets.rs
++++ b/crates/horizon-client/src/android_control_assets.rs
+@@ -50,17 +50,40 @@
+                 entry["source"].as_str().ok_or("Missing control source")?
+             )
+         };
+-        let url =
+-            format!("https://raw.githubusercontent.com/Mojang/bedrock-samples/{revision}/{source}");
++        let raw = format!(
++            "https://raw.githubusercontent.com/Mojang/bedrock-samples/{revision}/{source}"
++        );
++        // raw.githubusercontent.com is unreachable on some networks (a connection
++        // refusal, not a 404); the same path behind a mirror serves the identical
++        // bytes, and the checksum below still decides whether they are the pinned
++        // file. The direct address stays last, for networks where it works.
+         let mut bytes = Vec::new();
+-        agent
+-            .get(&url)
+-            .call()?
+-            .into_reader()
+-            .take(size + 1)
+-            .read_to_end(&mut bytes)?;
+-        if bytes.len() as u64 != size || format!("{:x}", Sha256::digest(&bytes)) != hash {
+-            return Err(format!("Control texture checksum mismatch: {name}").into());
++        let mut failure = String::new();
++        for url in [format!("https://ghproxy.net/{raw}"), raw.clone()] {
++            bytes.clear();
++            let fetched = match agent.get(&url).call() {
++                Ok(response) => {
++                    let mut read = response.into_reader();
++                    read.by_ref()
++                        .take(size + 1)
++                        .read_to_end(&mut bytes)
++                        .map_err(|e| e.to_string())
++                }
++                Err(e) => Err(e.to_string()),
++            };
++            match fetched {
++                Ok(_) if bytes.len() as u64 == size
++                    && format!("{:x}", Sha256::digest(&bytes)) == hash =>
++                {
++                    failure.clear();
++                    break;
++                }
++                Ok(_) => failure = format!("{url}: checksum mismatch"),
++                Err(e) => failure = format!("{url}: {e}"),
++            }
++        }
++        if !failure.is_empty() {
++            return Err(format!("Control texture {name}: {failure}").into());
+         }
+         fs::create_dir_all(file.parent().ok_or("Missing texture parent")?)?;
+         fs::write(file, bytes)?;
+--- a/crates/horizon-client/src/bedrock_touch.rs
++++ b/crates/horizon-client/src/bedrock_touch.rs
+@@ -229,22 +229,29 @@
+         .build();
+     let get = |entry: &serde_json::Value| -> Result<Vec<u8>, String> {
+         let source = entry["source"].as_str().unwrap_or_default();
+-        let url = format!("https://raw.githubusercontent.com/{repository}/{revision}/{source}");
+-        let mut bytes = Vec::new();
+-        std::io::Read::read_to_end(
+-            &mut agent
+-                .get(&url)
+-                .call()
+-                .map_err(|e| format!("{source}: {e}"))?
+-                .into_reader(),
+-            &mut bytes,
+-        )
+-        .map_err(|e| format!("{source}: {e}"))?;
+-        let sha1 = entry["sha1"].as_str().unwrap_or_default();
+-        if blob_sha1(&bytes) != sha1 {
+-            return Err(format!("{source}: not the file the manifest names"));
+-        }
+-        Ok(bytes)
++        let raw = format!("https://raw.githubusercontent.com/{repository}/{revision}/{source}");
++        // As in android_control_assets: a mirror first, the direct address last, and
++        // the manifest's SHA-1 decides which answer is the pinned file.
++        let mut failure = format!("{source}: nothing fetched");
++        for url in [format!("https://ghproxy.net/{raw}"), raw.clone()] {
++            let mut bytes = Vec::new();
++            match agent.get(&url).call() {
++                Ok(response) => {
++                    if let Err(e) =
++                        std::io::Read::read_to_end(&mut response.into_reader(), &mut bytes)
++                    {
++                        failure = format!("{source}: {e} ({url})");
++                        continue;
++                    }
++                    if blob_sha1(&bytes) == entry["sha1"].as_str().unwrap_or_default() {
++                        return Ok(bytes);
++                    }
++                    failure = format!("{source}: not the file the manifest names ({url})");
++                }
++                Err(e) => failure = format!("{source}: {e} ({url})"),
++            }
++        }
++        Err(failure)
+     };
+     let dir = folder(resources);
+     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
