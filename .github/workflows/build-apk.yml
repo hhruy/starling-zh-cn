@@ -68,7 +68,7 @@ jobs:
           distribution: temurin
           java-version: '25'
 
-            - name: Install the Android build-tools, platform and NDK build_apk.py pins
+      - name: Install the Android build-tools, platform and NDK build_apk.py pins
         run: |
           set -euo pipefail
           sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
@@ -110,7 +110,7 @@ jobs:
           set -euo pipefail
           sudo swapoff -a || true
           where=/mnt; size=20G
-          avail=$(df --output=avail -BG "$where" 2>/dev/null | tail -1 | tr -dc 0-9)
+          avail=$(df --output=avail -BG "$where" 2>/dev/null | tail -1 | tr -dc 0-9 || true)
           if [ "${avail:-0}" -lt 30 ]; then where=$RUNNER_TEMP; size=10G; fi
           sudo fallocate -l "$size" "$where/fast.swap"
           sudo chmod 600 "$where/fast.swap"
