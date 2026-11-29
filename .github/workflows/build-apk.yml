@@ -68,14 +68,23 @@ jobs:
           distribution: temurin
           java-version: '25'
 
-      - name: Install the Android build-tools, platform and NDK build_apk.py pins
+            - name: Install the Android build-tools, platform and NDK build_apk.py pins
         run: |
           set -euo pipefail
           sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
           sdkmanager="$sdk/cmdline-tools/latest/bin/sdkmanager"
           if [ ! -x "$sdkmanager" ]; then sdkmanager="$(command -v sdkmanager)"; fi
-          yes | "$sdkmanager" --install \
+          # sdkmanager stops reading stdin once it has the answers, which kills
+          # `yes` with SIGPIPE; with pipefail on, the pipeline would then report
+          # a failure even though the install worked. Judge only sdkmanager.
+          set +o pipefail
+          yes 2>/dev/null | "$sdkmanager" --install \
             "build-tools;35.0.0" "platforms;android-36" "ndk;28.2.13676358" > /dev/null
+          set -o pipefail
+          # Fail here, with a readable message, if a package is missing.
+          for p in "build-tools/35.0.0/aapt2" "platforms/android-36/android.jar" "ndk/28.2.13676358/toolchains"; do
+            [ -e "$sdk/$p" ] || { echo "::error::$sdk/$p is missing after sdkmanager"; ls "$sdk"; exit 1; }
+          done
           echo "ANDROID_HOME=$sdk" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_HOME=$sdk/ndk/28.2.13676358" >> "$GITHUB_ENV"
 
